@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Instala la compilacion NO OFICIAL de /e/OS (Android 17) en Nothing Phone (4a) Pro (FroggerPro).
 # Usa el recovery oficial AERA R1.0 para FroggerPro (aera-recovery.com).
-# Uso: ./eos-flash.sh
+# Uso: ./eos-flash.sh [--check]
+#   --check  solo comprueba requisitos, movil, espacio y URLs; no flashea ni borra nada.
 # Requiere en el movil: Opciones de desarrollador activadas, Depuracion USB activada
 # y "Desbloqueo OEM" activado en Opciones de desarrollador.
 set -euo pipefail
@@ -16,6 +17,7 @@ ROM_ID="1PF5o7HcJPfLlvqHwJvMZ_UghZboNspJg"
 ROM_NAME="e-4.4.2-a17-20261108-UNOFFICIAL-FroggerPro.zip"
 ROM="$WORK/$ROM_NAME"
 ROM_EXPECTED_SIZE=4616624467
+ROM_URL="https://drive.usercontent.google.com/download?id=${ROM_ID}&export=download&confirm=t"
 DEVICE_CODENAME="FroggerPro"
 PARTITIONS="boot,dtbo,vendor_boot"
 
@@ -25,7 +27,23 @@ AERA_NAME="AERA-R1.0-Beta-Official-froggerpro.zip"
 AERA_ZIP="$WORK/$AERA_NAME"
 AERA_SHA256="96e8f8328eb32d2b6c13d371ee814c864769ab0ab49f8a75564b0c98cc7eccf8"
 
-mkdir -p "$WORK" "$IMAGES" "$TOOLS"
+usage() {
+  echo "Uso: ./eos-flash.sh [--check]"
+  echo "  (sin opciones)  instala /e/OS no oficial (borra todos los datos)."
+  echo "  --check         solo comprueba requisitos, movil, espacio y URLs; no flashea ni borra nada."
+}
+
+CHECK_MODE=0
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+case "${1:-}" in
+  --check) CHECK_MODE=1 ;;
+  -h|--help) usage; exit 0 ;;
+  "") ;;
+  *) echo "Opcion no reconocida: $1" >&2; usage >&2; exit 2 ;;
+esac
 
 say()  { printf '\n\033[1;36m%s\033[0m\n' "$*"; }
 warn() { printf '\n\033[1;33mAVISO: %s\033[0m\n' "$*"; }
@@ -110,7 +128,161 @@ fastboot_state() {
   fastboot getvar "$1" 2>&1 | tr -d '\r' | sed -n "s/^$1: *//p" | head -n1
 }
 
+# ---------- Modo --check (solo lectura, no flashea ni borra) ----------
+CHECK_FAILS=0
+CHECK_WARNS=0
+ok()     { printf '  [OK]    %s\n' "$*"; }
+fail()   { printf '  [FALLO] %s\n' "$*"; CHECK_FAILS=$((CHECK_FAILS + 1)); }
+c_warn() { printf '  [AVISO] %s\n' "$*"; CHECK_WARNS=$((CHECK_WARNS + 1)); }
+
+url_code() {
+  local url="$1" code=""
+  code="$(curl -sIL --max-time 25 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+  printf '%s' "${code:-000}"
+}
+
+url_length() {
+  local url="$1"
+  curl -sIL --max-time 25 "$url" 2>/dev/null | tr -d '\r' \
+    | awk 'tolower($1)=="content-length:" {len=$2} END {print len}'
+}
+
+check_url() {
+  local label="$1" url="$2" code
+  code="$(url_code "$url")"
+  if [ "$code" = "200" ] || [ "$code" = "206" ]; then
+    ok "$label (HTTP $code)"
+  else
+    fail "$label no responde (HTTP ${code:-000}): $url"
+  fi
+}
+
+check_tool() {
+  local cmd="$1" pkg="$2" optional="${3:-0}"
+  if command -v "$cmd" >/dev/null 2>&1; then
+    ok "Programa '$cmd' disponible"
+  elif [ "$optional" = "1" ]; then
+    c_warn "Programa '$cmd' no instalado; el script lo descargara al ejecutarse"
+  else
+    fail "Falta el programa '$cmd' (instala con: sudo apt install $pkg)"
+  fi
+}
+
+check_mobile_eos() {
+  local state="" code="" prod="" unlocked="" locked="" verified="" build=""
+  if command -v adb >/dev/null 2>&1; then
+    state="$(adb get-state 2>/dev/null | tr -d '\r' || true)"
+  fi
+  if [ "$state" = "device" ]; then
+    code="$(adb shell getprop ro.product.device 2>/dev/null | tr -d '\r' || true)"
+    if [ "$code" = "$DEVICE_CODENAME" ]; then
+      ok "Movil conectado por ADB: dispositivo $code"
+    else
+      fail "Movil conectado por ADB con dispositivo '$code'; se esperaba '$DEVICE_CODENAME'"
+    fi
+    build="$(adb shell getprop ro.build.display.id 2>/dev/null | tr -d '\r' || true)"
+    [ -n "$build" ] && ok "Version actual: $build"
+    locked="$(adb shell getprop ro.boot.flash.locked 2>/dev/null | tr -d '\r' || true)"
+    verified="$(adb shell getprop ro.boot.verifiedbootstate 2>/dev/null | tr -d '\r' || true)"
+    case "$locked" in
+      1) ok "Bootloader bloqueado (se desbloqueara al ejecutar; borra todos los datos)" ;;
+      0) ok "Bootloader desbloqueado" ;;
+      *) c_warn "No se pudo leer el estado del bootloader por ADB" ;;
+    esac
+    case "$verified" in
+      green|orange) ok "Estado verifiedboot: $verified" ;;
+    esac
+  elif command -v fastboot >/dev/null 2>&1 && fastboot devices 2>/dev/null | grep -qE 'fastboot|update'; then
+    prod="$(fastboot_state product || true)"
+    unlocked="$(fastboot_state unlocked || true)"
+    case "${prod,,}" in
+      *frogger*) ok "Movil conectado en fastboot (producto: $prod)" ;;
+      "") c_warn "Movil conectado en fastboot, pero no se pudo leer el producto" ;;
+      *) fail "Movil en fastboot con producto '$prod'; se esperaba FroggerPro" ;;
+    esac
+    case "$unlocked" in
+      yes) ok "Bootloader desbloqueado" ;;
+      no) c_warn "Bootloader bloqueado; al ejecutar se intentara desbloquear (borra todos los datos)" ;;
+      *) c_warn "No se pudo leer el estado del bootloader en fastboot" ;;
+    esac
+  elif command -v adb >/dev/null 2>&1 && adb devices 2>/dev/null | grep -q "unauthorized"; then
+    fail "Movil conectado pero sin autorizar. Desbloquealo y pulsa 'Permitir' en el aviso de Depuracion USB."
+  else
+    fail "No se detecta el movil por ADB ni en fastboot. Conecta el cable, activa la Depuracion USB y autoriza el PC."
+  fi
+}
+
+run_checks() {
+  local free_kb="" code="" len="" dumper_url=""
+  say "=== Comprobacion previa (--check): no se flashea ni se borra nada ==="
+
+  say "1/4 Requisitos del PC"
+  check_tool curl curl
+  check_tool unzip unzip
+  check_tool tar tar
+  check_tool sha256sum coreutils
+  check_tool adb android-tools-adb 1
+  check_tool fastboot android-tools-fastboot 1
+
+  say "2/4 Espacio libre en disco"
+  free_kb="$(df -Pk "$BASE" | awk 'NR==2 {print $4}')"
+  if [ "${free_kb:-0}" -ge 18000000 ]; then
+    ok "Espacio libre: $((free_kb / 1048576)) GB (minimo recomendado: 18 GB)"
+  else
+    fail "Espacio libre insuficiente: $((free_kb / 1048576)) GB; se recomiendan 18 GB (unos 20 GB)"
+  fi
+
+  say "3/4 URLs de descarga"
+  if command -v curl >/dev/null 2>&1; then
+    code="$(url_code "$ROM_URL")"
+    if [ "$code" = "200" ]; then
+      len="$(url_length "$ROM_URL")"
+      if [ "$len" = "$ROM_EXPECTED_SIZE" ]; then
+        ok "ROM /e/OS: HTTP 200, tamano esperado ($len bytes)"
+      elif [ -n "$len" ]; then
+        fail "ROM /e/OS: el servidor anuncia $len bytes; se esperaban $ROM_EXPECTED_SIZE"
+      else
+        ok "ROM /e/OS: HTTP 200 (el servidor no envia Content-Length)"
+      fi
+    else
+      fail "ROM /e/OS no responde (HTTP ${code:-000})"
+    fi
+    check_url "Recovery AERA R1.0" "$AERA_URL"
+    dumper_url="$(curl -fsSL --max-time 25 https://api.github.com/repos/ssut/payload-dumper-go/releases/latest 2>/dev/null \
+      | grep -oE 'https://[^\"]*_linux_amd64\.tar\.gz' | head -n1 || true)"
+    if [ -n "$dumper_url" ]; then
+      check_url "payload-dumper-go ($(basename "$dumper_url"))" "$dumper_url"
+    else
+      fail "No se encontro la descarga linux_amd64 de payload-dumper-go en GitHub"
+    fi
+    if ! command -v adb >/dev/null 2>&1 || ! command -v fastboot >/dev/null 2>&1; then
+      check_url "Android Platform Tools (adb/fastboot)" "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+    fi
+  else
+    fail "No se pueden comprobar las URLs: falta curl"
+  fi
+
+  say "4/4 Conexion del movil"
+  check_mobile_eos
+
+  printf '\nResultado: %s fallo(s), %s aviso(s).\n' "$CHECK_FAILS" "$CHECK_WARNS"
+  if [ "$CHECK_FAILS" -eq 0 ]; then
+    printf 'Todo listo para ejecutar ./eos-flash.sh en serio.\n'
+    return 0
+  fi
+  printf 'Corrige los fallos antes de ejecutar ./eos-flash.sh en serio.\n'
+  return 1
+}
+
 # ---------- 1. Aviso y comprobaciones ----------
+if [ "$CHECK_MODE" = "1" ]; then
+  trap - ERR
+  set +e
+  run_checks
+  exit $?
+fi
+
+mkdir -p "$WORK" "$IMAGES" "$TOOLS"
 say "=== /e/OS no oficial para Nothing Phone (4a) Pro (FroggerPro) ==="
 cat <<'EOF'
 Esto instala una compilacion NO OFICIAL y experimental de /e/OS (Android 17).
@@ -167,8 +339,7 @@ fi
 
 if [ ! -f "$ROM" ] || [ "$(stat -c%s "$ROM" 2>/dev/null || echo 0)" -ne "$ROM_EXPECTED_SIZE" ]; then
   say "Descargando /e/OS ($ROM_NAME, unos 4,6 GB). Se puede reanudar si se corta..."
-  curl -fL --retry 5 -C - -o "$ROM" \
-    "https://drive.usercontent.google.com/download?id=${ROM_ID}&export=download&confirm=t" \
+  curl -fL --retry 5 -C - -o "$ROM" "$ROM_URL" \
     || die "Fallo la descarga de la ROM. Revisa la conexion y vuelve a ejecutar el script."
 fi
 

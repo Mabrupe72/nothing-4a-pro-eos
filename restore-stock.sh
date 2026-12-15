@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Restaura Nothing OS (firmware de fabrica) en Nothing Phone (4a) Pro (FroggerPro).
 # Descarga el firmware de Nothing Archive y usa el script oficial Nothing Flasher.
-# Uso: ./restore-stock.sh
+# Uso: ./restore-stock.sh [--check]
+#   --check  solo comprueba requisitos, movil, espacio y URLs; no flashea ni borra nada.
 set -euo pipefail
 
 BASE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,7 +11,23 @@ STOCK_ROOT="$BASE/stock"
 FLASHER_URL="https://raw.githubusercontent.com/spike0en/nothing_fastboot_flasher/froggerpro/bash/flash_all.sh"
 API_RELEASES="https://api.github.com/repos/spike0en/nothing_archive/releases?per_page=100"
 
-mkdir -p "$TOOLS" "$STOCK_ROOT"
+usage() {
+  echo "Uso: ./restore-stock.sh [--check]"
+  echo "  (sin opciones)  restaura Nothing OS (borra todos los datos)."
+  echo "  --check         solo comprueba requisitos, movil, espacio y URLs; no flashea ni borra nada."
+}
+
+CHECK_MODE=0
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+case "${1:-}" in
+  --check) CHECK_MODE=1 ;;
+  -h|--help) usage; exit 0 ;;
+  "") ;;
+  *) echo "Opcion no reconocida: $1" >&2; usage >&2; exit 2 ;;
+esac
 
 say()  { printf '\n\033[1;36m%s\033[0m\n' "$*"; }
 warn() { printf '\n\033[1;33mAVISO: %s\033[0m\n' "$*"; }
@@ -55,6 +72,172 @@ wait_fastboot() {
   done
 }
 
+fastboot_state() {
+  fastboot getvar "$1" 2>&1 | tr -d '\r' | sed -n "s/^$1: *//p" | head -n1
+}
+
+# ---------- Modo --check (solo lectura, no flashea ni borra) ----------
+CHECK_FAILS=0
+CHECK_WARNS=0
+ok()     { printf '  [OK]    %s\n' "$*"; }
+fail()   { printf '  [FALLO] %s\n' "$*"; CHECK_FAILS=$((CHECK_FAILS + 1)); }
+c_warn() { printf '  [AVISO] %s\n' "$*"; CHECK_WARNS=$((CHECK_WARNS + 1)); }
+
+url_code() {
+  local url="$1" code=""
+  code="$(curl -sIL --max-time 25 -o /dev/null -w '%{http_code}' "$url" 2>/dev/null || true)"
+  printf '%s' "${code:-000}"
+}
+
+check_url() {
+  local label="$1" url="$2" code
+  code="$(url_code "$url")"
+  if [ "$code" = "200" ] || [ "$code" = "206" ]; then
+    ok "$label (HTTP $code)"
+  else
+    fail "$label no responde (HTTP ${code:-000}): $url"
+  fi
+}
+
+check_tool() {
+  local cmd="$1" pkg="$2" optional="${3:-0}"
+  if command -v "$cmd" >/dev/null 2>&1; then
+    ok "Programa '$cmd' disponible"
+  elif [ "$optional" = "1" ]; then
+    c_warn "Programa '$cmd' no instalado; el script lo descargara al ejecutarse"
+  else
+    fail "Falta el programa '$cmd' (instala con: sudo apt install $pkg)"
+  fi
+}
+
+check_mobile_restore() {
+  local state="" code="" locked="" prod="" unlocked=""
+  if command -v adb >/dev/null 2>&1; then
+    state="$(adb get-state 2>/dev/null | tr -d '\r' || true)"
+  fi
+  if [ "$state" = "device" ]; then
+    code="$(adb shell getprop ro.product.device 2>/dev/null | tr -d '\r' || true)"
+    if [ "$code" = "FroggerPro" ]; then
+      ok "Movil conectado por ADB: dispositivo $code (al ejecutar se reiniciara al bootloader)"
+    else
+      fail "Movil conectado por ADB con dispositivo '$code'; se esperaba 'FroggerPro'"
+    fi
+    locked="$(adb shell getprop ro.boot.flash.locked 2>/dev/null | tr -d '\r' || true)"
+    case "$locked" in
+      0) ok "Bootloader desbloqueado" ;;
+      1) ok "Bootloader bloqueado (si ya tienes Nothing OS de fabrica, no hace falta restaurar)" ;;
+      *) c_warn "No se pudo leer el estado del bootloader por ADB" ;;
+    esac
+  elif command -v fastboot >/dev/null 2>&1 && fastboot devices 2>/dev/null | grep -qE 'fastboot|update'; then
+    prod="$(fastboot_state product || true)"
+    unlocked="$(fastboot_state unlocked || true)"
+    case "${prod,,}" in
+      *frogger*) ok "Movil conectado en fastboot (producto: $prod)" ;;
+      "") c_warn "Movil conectado en fastboot, pero no se pudo leer el producto" ;;
+      *) fail "Movil en fastboot con producto '$prod'; se esperaba FroggerPro" ;;
+    esac
+    case "$unlocked" in
+      yes) ok "Bootloader desbloqueado" ;;
+      no) fail "Bootloader bloqueado: desbloquealo antes de restaurar Nothing OS" ;;
+      *) c_warn "No se pudo leer el estado del bootloader en fastboot" ;;
+    esac
+  elif command -v adb >/dev/null 2>&1 && adb devices 2>/dev/null | grep -q "unauthorized"; then
+    fail "Movil conectado pero sin autorizar. Desbloquealo y pulsa 'Permitir' en el aviso de Depuracion USB."
+  else
+    fail "No se detecta el movil. Conecta el cable y entra en bootloader (Encendido + Volumen abajo) o activa la Depuracion USB."
+  fi
+}
+
+run_checks() {
+  local free_kb="" releases="" tag="" u=""
+  local info=() urls=()
+  say "=== Comprobacion previa (--check): no se flashea ni se borra nada ==="
+
+  say "1/4 Requisitos del PC"
+  check_tool curl curl
+  check_tool unzip unzip
+  check_tool python3 python3
+  check_tool 7z p7zip-full
+  check_tool sha256sum coreutils
+  check_tool adb android-tools-adb 1
+  check_tool fastboot android-tools-fastboot 1
+
+  say "2/4 Espacio libre en disco"
+  free_kb="$(df -Pk "$BASE" | awk 'NR==2 {print $4}')"
+  if [ "${free_kb:-0}" -ge 18000000 ]; then
+    ok "Espacio libre: $((free_kb / 1048576)) GB (minimo recomendado: 18 GB)"
+  else
+    fail "Espacio libre insuficiente: $((free_kb / 1048576)) GB; se recomiendan 18 GB"
+  fi
+
+  say "3/4 URLs de descarga"
+  if command -v curl >/dev/null 2>&1; then
+    check_url "Nothing Archive (API de releases)" "$API_RELEASES"
+    check_url "Nothing Flasher (flash_all.sh)" "$FLASHER_URL"
+    if ! command -v adb >/dev/null 2>&1 || ! command -v fastboot >/dev/null 2>&1; then
+      check_url "Android Platform Tools (adb/fastboot)" "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+    fi
+    if curl -fsSL --max-time 25 "$FLASHER_URL" 2>/dev/null | bash -n 2>/dev/null; then
+      ok "Nothing Flasher: descarga y sintaxis correctas"
+    else
+      fail "Nothing Flasher: no se pudo descargar o tiene errores de sintaxis"
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+      releases="$(curl -fsSL --max-time 30 "$API_RELEASES" 2>/dev/null || true)"
+      mapfile -t info < <(printf '%s' "$releases" | python3 -c '
+import json, sys
+try:
+    releases = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for r in releases:
+    if r.get("tag_name", "").startswith("FroggerPro_") and not r.get("draft"):
+        print(r["tag_name"])
+        for a in r.get("assets", []):
+            print(a["browser_download_url"])
+        break
+' 2>/dev/null)
+      if [ "${#info[@]}" -eq 0 ]; then
+        fail "No se encontro ninguna release de FroggerPro en Nothing Archive"
+      else
+        tag="${info[0]}"
+        urls=("${info[@]:1}")
+        if [ "${#urls[@]}" -gt 0 ]; then
+          ok "Release FroggerPro: $tag (${#urls[@]} archivo(s))"
+          for u in "${urls[@]}"; do
+            check_url "Firmware: $(basename "$u")" "$u"
+          done
+        else
+          fail "La release $tag no tiene archivos descargables"
+        fi
+      fi
+    else
+      fail "No se pudo consultar la release de FroggerPro: falta python3"
+    fi
+  else
+    fail "No se pueden comprobar las URLs: falta curl"
+  fi
+
+  say "4/4 Conexion del movil"
+  check_mobile_restore
+
+  printf '\nResultado: %s fallo(s), %s aviso(s).\n' "$CHECK_FAILS" "$CHECK_WARNS"
+  if [ "$CHECK_FAILS" -eq 0 ]; then
+    printf 'Todo listo para ejecutar ./restore-stock.sh en serio.\n'
+    return 0
+  fi
+  printf 'Corrige los fallos antes de ejecutar ./restore-stock.sh en serio.\n'
+  return 1
+}
+
+if [ "$CHECK_MODE" = "1" ]; then
+  trap - ERR
+  set +e
+  run_checks
+  exit $?
+fi
+
+mkdir -p "$TOOLS" "$STOCK_ROOT"
 say "=== Restaurar Nothing OS en Nothing Phone (4a) Pro (FroggerPro) ==="
 cat <<'EOF'
 Esto descarga el firmware oficial de Nothing OS (unos 7 GB), lo flashea y borra

@@ -16,6 +16,17 @@ Scripts para Linux. Se ejecutan en tu PC con el movil conectado por USB.
 
 Si no tienes `adb` y `fastboot`, el script los descarga solo.
 
+## Comprobar antes de empezar (modo seguro)
+
+```bash
+./eos-flash.sh --check
+./restore-stock.sh --check
+```
+
+No flashea ni borra nada. Comprueba los programas necesarios, el espacio libre,
+que las URLs de descarga responden y la conexion del movil. Si algo falla, lo
+indica antes de ejecutar los scripts en serio.
+
 ## Instalar /e/OS no oficial
 
 ```bash
